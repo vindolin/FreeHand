@@ -1,4 +1,4 @@
-"""The environment bash commands get (`shell_environment_policy`). Standard library only.
+"""The environment child processes get (`shell_environment_policy`). Standard library only.
 
 Freehand does not sandbox commands, so this is not a security boundary; it keeps API keys and tokens out of commands
 for people who ask for that, so the model does not see them in a command's output by accident.
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import sys
 from typing import Any
 
 CORE_ENV = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER", "TZ",
@@ -15,26 +16,47 @@ DEFAULT_ENV_EXCLUDES = ("*KEY*", "*SECRET*", "*TOKEN*")
 
 
 def _inside(path: str, root: str) -> bool:
+    # A relative entry is resolved by the loader against cwd, not against the bundle root. Bare LD_PRELOAD names
+    # such as libfoo.so must survive even when the process happens to run inside a bundle.
+    if not os.path.isabs(path):
+        return False
     try:
         return os.path.commonpath((os.path.realpath(path), root)) == root
     except ValueError:
         return False
 
 
-def clean_appimage_env(env: dict[str, str]) -> dict[str, str]:
-    """Drop library paths that belong to a mounted AppImage.
+def _bundle_roots(env: dict[str, str]) -> list[str]:
+    roots: list[str] = []
+    appdir = env.get("APPDIR")
+    if appdir:
+        roots.append(os.path.realpath(appdir))
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if isinstance(meipass, str) and meipass:
+            root = os.path.realpath(meipass)
+            if root not in roots:
+                roots.append(root)
+    return roots
 
-    An AppImage puts its bundled libraries first on LD_LIBRARY_PATH. A system binary started from that environment
-    then loads the bundle's older libraries; the 0.1.5 AppImage ships readline 8.2, for example, and system bash
-    5.3 aborts with "undefined symbol: rl_print_keybinding" before it can run a command. Only entries inside
-    APPDIR are removed, so a person's own library paths survive.
+
+def clean_bundle_env(env: dict[str, str]) -> dict[str, str]:
+    """Drop library paths that belong to a mounted AppImage or a frozen Python bundle.
+
+    An AppImage prepends its payload to LD_LIBRARY_PATH, and PyInstaller prepends ``sys._MEIPASS`` in every frozen
+    Linux build (AppImage, deb, rpm and unpacked). A system binary started from that environment then loads the
+    bundle's older libraries; the 0.1.5 AppImage ships readline 8.2, for example, and system bash 5.3 aborts with
+    "undefined symbol: rl_print_keybinding" before it can run a command. Only entries inside a bundle root are
+    removed, so a person's own library paths survive.
+
+    LD_LIBRARY_PATH_ORIG is cleaned too: nested frozen processes overwrite it with the already-polluted value, so
+    restoring it would reintroduce the bundle path, while filtering its absolute entries works at every depth.
     """
     out = dict(env)
-    appdir = out.get("APPDIR")
-    if not appdir:
+    roots = _bundle_roots(out)
+    if not roots:
         return out
-    root = os.path.realpath(appdir)
-    for key in ("LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT"):
+    for key in ("LD_LIBRARY_PATH", "LD_LIBRARY_PATH_ORIG", "LD_PRELOAD", "LD_AUDIT"):
         value = out.get(key)
         if not value:
             continue
@@ -44,7 +66,7 @@ def clean_appimage_env(env: dict[str, str]) -> dict[str, str]:
         else:
             parts = value.split(os.pathsep)
             separator = os.pathsep
-        kept = [part for part in parts if part and not _inside(part, root)]
+        kept = [part for part in parts if part and not any(_inside(part, root) for root in roots)]
         if kept:
             out[key] = separator.join(kept)
         else:
@@ -58,7 +80,7 @@ def filter_env(env: dict[str, str], env_policy: dict[str, Any] | None = None) ->
     Defaults to inherit="all" with ignore_default_excludes=True so user workflows keep working out of the box;
     setting ignore_default_excludes=False drops variables matching *KEY*, *SECRET*, *TOKEN* (case-insensitive).
     """
-    out = clean_appimage_env(env)
+    out = clean_bundle_env(env)
     if not isinstance(env_policy, dict) or not env_policy:
         return out
     inherit = str(env_policy.get("inherit") or "all").lower()

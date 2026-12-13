@@ -72,7 +72,7 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
     if not specs:
         return None
     body = (json.dumps({"event": event, **payload}, ensure_ascii=False) + "\n").encode("utf-8")
-    env = shellenv.clean_appimage_env(dict(os.environ))
+    env = shellenv.clean_bundle_env(dict(os.environ))
     for spec in specs:
         # Files, not pipes: run() waits for EOF on captured pipes, which a background process the hook started
         # keeps open long after the hook itself exited, so the hook would be waited on until its timeout.

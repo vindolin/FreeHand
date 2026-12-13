@@ -11,8 +11,9 @@ def main() -> None:
     from freehand.runtime import shellenv
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
     shell = sys.argv[-1]
-    # The bundled Python needs LD_LIBRARY_PATH to start; the interactive shell must not inherit AppImage libraries.
-    env = shellenv.clean_appimage_env(dict(os.environ))
+    # PyInstaller's bootloader re-prepends _internal when this frozen child starts; only the shell must not
+    # inherit it.
+    env = shellenv.clean_bundle_env(dict(os.environ))
     os.execve(shell, [shell, "-i"], env)
 
 
