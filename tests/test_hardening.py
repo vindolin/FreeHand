@@ -1,6 +1,7 @@
 """Security hardening, proxy fallback, locks, hooks, doctor, gc, catalog sync & persistent MCP."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import shlex
@@ -40,6 +41,70 @@ def test_shell_environment_policy_filtering():
     # include_only
     only = shellenv.filter_env(base, {"inherit": "all", "include_only": ["NORMAL_*"]})
     assert only == {"NORMAL_VAR": "ok"}
+
+
+def test_shell_environment_drops_appimage_library_paths():
+    mount = "/tmp/.mount_freehand"
+    base = {
+        "PATH": "/usr/bin",
+        "APPDIR": mount,
+        "LD_LIBRARY_PATH": f"{mount}/resources/freehand/_internal:{mount}/usr/lib:/opt/cuda/lib64",
+        "LD_PRELOAD": f"{mount}/libhook.so /usr/lib/libkeep.so",
+        "LD_AUDIT": f"{mount}/libaudit.so",
+    }
+    env = shellenv.filter_env(base, None)
+    assert env["LD_LIBRARY_PATH"] == "/opt/cuda/lib64"
+    assert env["LD_PRELOAD"] == "/usr/lib/libkeep.so"
+    assert "LD_AUDIT" not in env
+    assert env["APPDIR"] == mount
+    # A sibling whose name starts with the mount path is not inside it.
+    base["LD_LIBRARY_PATH"] = mount + "-other/lib"
+    assert shellenv.filter_env(base, None)["LD_LIBRARY_PATH"] == mount + "-other/lib"
+    # Without APPDIR nothing changes.
+    del base["APPDIR"]
+    assert shellenv.filter_env(base, None) == base
+
+
+def test_run_shell_drops_appimage_library_paths(tmp_path, monkeypatch):
+    from freehand import inputs
+
+    captured = {}
+
+    class Proc:
+        returncode = 0
+        stdout = io.BytesIO(b"")
+
+        @staticmethod
+        def wait():
+            return 0
+
+    def fake_popen(argv, **kwargs):
+        captured.update(argv=argv, **kwargs)
+        return Proc()
+
+    monkeypatch.setattr(inputs.subprocess, "Popen", fake_popen)
+    monkeypatch.setenv("APPDIR", "/tmp/.mount_freehand")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_freehand/usr/lib:/opt/cuda/lib64")
+    inputs.run_shell("echo ok", tmp_path)
+    assert captured["env"]["LD_LIBRARY_PATH"] == "/opt/cuda/lib64"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="integrated terminals are POSIX-only")
+def test_terminal_child_drops_appimage_library_paths(monkeypatch):
+    import fcntl
+
+    from freehand import terminal_child
+
+    captured = {}
+    monkeypatch.setenv("APPDIR", "/tmp/.mount_freehand")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/.mount_freehand/usr/lib:/opt/cuda/lib64")
+    monkeypatch.setattr(fcntl, "ioctl", lambda *args: 0)
+    monkeypatch.setattr(terminal_child.os, "execve",
+                        lambda path, argv, env: captured.update(path=path, argv=argv, env=env))
+    monkeypatch.setattr(terminal_child.sys, "argv", ["freehand", "__terminal__", "/bin/bash"])
+    terminal_child.main()
+    assert captured["path"] == "/bin/bash"
+    assert captured["env"]["LD_LIBRARY_PATH"] == "/opt/cuda/lib64"
 
 
 def test_undecided_folder_does_not_load_agents_md_or_project_skills(tmp_path, monkeypatch, capsys):
